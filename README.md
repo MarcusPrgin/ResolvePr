@@ -1,4 +1,4 @@
-# SecPR
+# ResolvePR
 
 AI-powered security scanner for GitHub pull requests. Every PR gets reviewed for vulnerabilities the moment it's opened — inline comments, check run annotations, and a live dashboard.
 
