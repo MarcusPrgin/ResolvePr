@@ -35,7 +35,24 @@ export function HealthCard({ findings }: { findings: Finding[] }) {
   const topCWEs = Object.entries(byCwe).sort((a, b) => b[1] - a[1]).slice(0, 3)
 
   const sevBreakdown = [{ name: 's', ...Object.fromEntries(Object.entries(SEV_COLORS).map(([k]) => [k, bySev[k] || 0])) }]
-  const sparkline = Array.from({ length: 10 }, (_, i) => ({ pr: i + 1, findings: [3, 7, 5, 9, 4, 6, 8, 3, 6, 5][i] }))
+
+  // Real per-PR counts from the findings we were given. This used to be a
+  // hardcoded array ([3,7,5,9,...]) rendered under a "Last 10 PRs" heading —
+  // fabricated numbers presented as measurements in a security dashboard.
+  // No useMemo: the React Compiler is enabled for this project and memoizes
+  // this automatically, as it does for the counts computed above.
+  const prCounts: Record<string, { label: string; latest: number; findings: number }> = {}
+  for (const f of findings) {
+    const key = `${f.repo}#${f.pr}`
+    const prev = prCounts[key]
+    prCounts[key] = prev
+      ? { label: prev.label, latest: Math.max(prev.latest, f.created_at), findings: prev.findings + 1 }
+      : { label: `#${f.pr}`, latest: f.created_at, findings: 1 }
+  }
+  const sparkline = Object.values(prCounts)
+    .sort((a, b) => a.latest - b.latest)
+    .slice(-10)
+    .map(e => ({ pr: e.label, findings: e.findings }))
 
   const divider = (
     <div style={{ height: 1, background: TOKENS.surfaceBorder }} />
@@ -144,6 +161,9 @@ export function HealthCard({ findings }: { findings: Finding[] }) {
         <div style={{ fontSize: 11, fontWeight: 500, color: TOKENS.textTertiary, marginBottom: 10, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
           Last 10 PRs
         </div>
+        {sparkline.length === 0 ? (
+          <p style={{ fontSize: 12, color: TOKENS.textTertiary, margin: 0 }}>No findings</p>
+        ) : (
         <ResponsiveContainer width="100%" height={48}>
           <LineChart data={sparkline} margin={{ top: 4, right: 4, bottom: 0, left: -28 }}>
             <XAxis dataKey="pr" tick={{ fill: TOKENS.textTertiary, fontSize: 9 }} axisLine={false} tickLine={false} />
@@ -167,6 +187,7 @@ export function HealthCard({ findings }: { findings: Finding[] }) {
             />
           </LineChart>
         </ResponsiveContainer>
+        )}
       </div>
     </div>
   )
