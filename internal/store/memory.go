@@ -1,6 +1,7 @@
 package store
 
 import (
+	"strconv"
 	"sync"
 
 	"resolvepr/internal/llm"
@@ -59,7 +60,7 @@ func (s *MemoryStore) AllFindings(repo, status, severity string) ([]llm.Finding,
 func (s *MemoryStore) UpsertPR(pr PRRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := pr.RepoFull + "/" + string(rune(pr.PR)) + "/" + pr.SHA
+	key := pr.RepoFull + "/" + strconv.Itoa(pr.PR) + "/" + pr.SHA
 	if idx, ok := s.prByKey[key]; ok {
 		s.prs[idx] = pr
 	} else {
