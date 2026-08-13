@@ -84,8 +84,15 @@ function parseAddedLines(patch: string): number[] {
   let lineNum = 0
   for (const line of patch.split('\n')) {
     const hunk = line.match(/@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/)
-    if (hunk) { lineNum = parseInt(hunk[1]) - 1 }
-    else if (line.startsWith('+') && !line.startsWith('+++')) { lineNum++; lines.push(lineNum) }
+    if (hunk) { lineNum = parseInt(hunk[1]) - 1; continue }
+    // File headers must be skipped outright. Previously '+++' fell through to
+    // the final branch (it doesn't start with '-') and incremented the counter,
+    // shifting every subsequent line number by one.
+    if (line.startsWith('+++') || line.startsWith('---')) continue
+    // '\ No newline at end of file' is a marker, not file content.
+    if (line.startsWith('\\')) continue
+
+    if (line.startsWith('+')) { lineNum++; lines.push(lineNum) }
     else if (!line.startsWith('-')) { lineNum++ }
   }
   return lines
@@ -108,6 +115,48 @@ function contentID(cwe: string, file: string, line: number): string {
 
 const VALID_SEV = new Set(['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'])
 
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+
+// Retry on 429 (rate limited), 529 (overloaded) and 5xx, honouring Retry-After.
+// Without this a single rate-limit response aborts the scan for the whole PR —
+// the Go pipeline has always retried; this path did not.
+async function postWithRetry(
+  apiKey: string,
+  payload: unknown,
+  maxAttempts = 4,
+): Promise<Response> {
+  const backoff = [0, 2000, 4000, 8000]
+  let lastStatus = 0
+  let lastBody = ''
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (backoff[attempt] > 0) await sleep(backoff[attempt])
+
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify(payload),
+    })
+
+    if (res.ok) return res
+
+    const retriable = res.status === 429 || res.status === 529 || res.status >= 500
+    lastStatus = res.status
+    lastBody = await res.text().catch(() => '')
+    if (!retriable) throw new Error(`Anthropic ${lastStatus}: ${lastBody}`)
+
+    const retryAfter = Number(res.headers.get('retry-after'))
+    if (Number.isFinite(retryAfter) && retryAfter > 0) {
+      await sleep(Math.min(retryAfter, 60) * 1000)
+    }
+  }
+  throw new Error(`Anthropic ${lastStatus} after ${maxAttempts} attempts: ${lastBody}`)
+}
+
 async function reviewFile(
   filename: string,
   patch: string,
@@ -123,27 +172,23 @@ Diff:
 ${patch.slice(0, 12000)}
 \`\`\``
 
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': apiKey,
-      'anthropic-version': '2023-06-01',
-    },
-    body: JSON.stringify({
-      model: 'claude-sonnet-4-6',
-      max_tokens: 2048,
-      system: SYSTEM_PROMPT,
-      messages: [{ role: 'user', content: userMsg }],
-    }),
+  const res = await postWithRetry(apiKey, {
+    model: 'claude-sonnet-4-6',
+    // 2048 truncates once a file yields several findings with fix patches, and
+    // a truncated response fails JSON.parse — losing every finding for the file.
+    max_tokens: 8192,
+    system: SYSTEM_PROMPT,
+    messages: [{ role: 'user', content: userMsg }],
   })
 
-  if (!res.ok) {
-    throw new Error(`Anthropic ${res.status}: ${await res.text().catch(() => '')}`)
-  }
-
-  const data = await res.json() as { content?: { text?: string }[] }
-  const text = data.content?.[0]?.text ?? '{}'
+  const data = await res.json() as { content?: { type?: string; text?: string }[] }
+  // Concatenate every text block rather than assuming content[0] is the answer.
+  // A response that leads with a non-text block (or splits across blocks) would
+  // otherwise parse as '{}' and silently report zero findings.
+  const text = (data.content ?? [])
+    .filter(b => b.type === 'text' && typeof b.text === 'string')
+    .map(b => b.text)
+    .join('') || '{}'
 
   let parsed: { findings?: Record<string, unknown>[] }
   try { parsed = JSON.parse(extractJSON(text)) } catch { return [] }
@@ -162,17 +207,22 @@ ${patch.slice(0, 12000)}
     return null
   }
 
+  // Snap once and reuse. Previously the id was derived from the *reported* line
+  // while `line` used the *snapped* line, so two findings that snapped to the
+  // same line got different ids — defeating both the in-memory `seen` set and
+  // the `ON CONFLICT (id) DO NOTHING` insert, and producing duplicate rows.
   return (parsed.findings ?? [])
-    .filter(f =>
-      VALID_SEV.has(String(f.severity)) &&
-      Number(f.confidence) >= 0.55 &&
-      snapToChangedLine(Number(f.line)) !== null,
+    .map(f => ({ raw: f, line: snapToChangedLine(Number(f.line)) }))
+    .filter((entry): entry is { raw: Record<string, unknown>; line: number } =>
+      entry.line !== null &&
+      VALID_SEV.has(String(entry.raw.severity)) &&
+      Number(entry.raw.confidence) >= 0.55,
     )
-    .map(f => ({
-      id:             contentID(String(f.cwe), filename, Number(f.line)),
+    .map(({ raw: f, line }) => ({
+      id:             contentID(String(f.cwe), filename, line),
       cwe:            String(f.cwe),
       severity:       String(f.severity) as ScanFinding['severity'],
-      line:           snapToChangedLine(Number(f.line))!,
+      line,
       summary:        String(f.summary ?? ''),
       why_it_matters: String(f.why_it_matters ?? ''),
       before_patch:   f.before_patch ? String(f.before_patch) : undefined,
