@@ -272,6 +272,19 @@ func handleRescan(w http.ResponseWriter, r *http.Request) {
 
 // ── PR processing ─────────────────────────────────────────────────────────────
 
+// shortSHA truncates a commit SHA for logging without assuming a length.
+// A malformed or empty SHA would otherwise panic on sha[:7], and because
+// processPR runs in its own goroutine that panic takes down the whole server.
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	if sha == "" {
+		return "(none)"
+	}
+	return sha
+}
+
 func processPR(evt webhookEvent) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -281,13 +294,13 @@ func processPR(evt webhookEvent) {
 	prNum := evt.Number
 	sha := evt.PullRequest.Head.SHA
 	repoFull := fmt.Sprintf("%s/%s", owner, repo)
-	now := time.Now().Unix()
+	startedAt := time.Now().Unix()
 
-	log.Printf("[secpr] processing %s#%d sha=%s", repoFull, prNum, sha[:7])
+	log.Printf("[secpr] processing %s#%d sha=%s", repoFull, prNum, shortSHA(sha))
 
 	// Skip if this exact commit was already successfully scanned
 	if exists, err := db.HasCompleteScan(repoFull, prNum, sha); err == nil && exists {
-		log.Printf("[secpr] skip duplicate scan %s#%d sha=%s", repoFull, prNum, sha[:7])
+		log.Printf("[secpr] skip duplicate scan %s#%d sha=%s", repoFull, prNum, shortSHA(sha))
 		return
 	}
 
@@ -295,13 +308,13 @@ func processPR(evt webhookEvent) {
 	_ = db.UpsertPR(store.PRRecord{
 		Owner: owner, Repo: repo, RepoFull: repoFull,
 		PR: prNum, SHA: sha, Status: "scanning",
-		FindingsCount: 0, ScannedAt: now,
+		FindingsCount: 0, ScannedAt: startedAt,
 	})
 
 	token, err := ghClient.InstallationToken(ctx, evt.Installation.ID)
 	if err != nil {
 		log.Printf("[secpr] install token: %v", err)
-		_ = db.UpsertPR(store.PRRecord{Owner: owner, Repo: repo, RepoFull: repoFull, PR: prNum, SHA: sha, Status: "failed", ScannedAt: now, ErrorMessage: fmt.Sprintf("install token: %v", err)})
+		_ = db.UpsertPR(store.PRRecord{Owner: owner, Repo: repo, RepoFull: repoFull, PR: prNum, SHA: sha, Status: "failed", ScannedAt: time.Now().Unix(), ErrorMessage: fmt.Sprintf("install token: %v", err)})
 		return
 	}
 
@@ -309,12 +322,11 @@ func processPR(evt webhookEvent) {
 	if err != nil {
 		log.Printf("[secpr] create check: %v", err)
 	}
-	_ = checkID
 
 	files, err := gh.PullRequestFiles(ctx, token, owner, repo, prNum)
 	if err != nil {
 		log.Printf("[secpr] list files: %v", err)
-		_ = db.UpsertPR(store.PRRecord{Owner: owner, Repo: repo, RepoFull: repoFull, PR: prNum, SHA: sha, Status: "failed", ScannedAt: now, ErrorMessage: fmt.Sprintf("list files: %v", err)})
+		_ = db.UpsertPR(store.PRRecord{Owner: owner, Repo: repo, RepoFull: repoFull, PR: prNum, SHA: sha, Status: "failed", ScannedAt: time.Now().Unix(), ErrorMessage: fmt.Sprintf("list files: %v", err)})
 		return
 	}
 
@@ -359,7 +371,7 @@ func processPR(evt webhookEvent) {
 				fnd.PR = prNum
 				fnd.File = f.Filename
 				fnd.Line = fileLine
-				fnd.CreatedAt = now
+				fnd.CreatedAt = startedAt
 				fnd.Status = "open"
 				if err := db.AddFinding(fnd); err != nil {
 					log.Printf("[secpr] store finding: %v", err)
@@ -369,11 +381,13 @@ func processPR(evt webhookEvent) {
 		}
 	}
 
-	// Mark PR as complete with final finding count
+	// Mark PR as complete with final finding count. Stamp the time the scan
+	// actually finished — a scan can run for minutes, and reusing the start
+	// time makes the dashboard's "scanned at" column wrong.
 	_ = db.UpsertPR(store.PRRecord{
 		Owner: owner, Repo: repo, RepoFull: repoFull,
 		PR: prNum, SHA: sha, Status: "complete",
-		FindingsCount: len(allFindings), ScannedAt: now,
+		FindingsCount: len(allFindings), ScannedAt: time.Now().Unix(),
 	})
 
 	if err := output.PostSummary(ctx, token, owner, repo, prNum, allFindings); err != nil {
