@@ -14,6 +14,10 @@ type Hunk struct {
 	AddedLines []int
 	// DiffPositions maps a new-file line number -> its position within the patch.
 	// Use this when posting inline comments — GitHub wants the position, not the line.
+	//
+	// GitHub defines position as "the number of lines down from the first @@ hunk
+	// header": the line immediately below the first @@ is position 1. Since the
+	// patch string starts at that header, position == the line's 0-based index.
 	DiffPositions map[int]int
 }
 
@@ -26,10 +30,9 @@ func Parse(patch string) Hunk {
 	}
 
 	var newLine int
-	pos := 0
-	for _, line := range strings.Split(patch, "\n") {
-		pos++
-
+	// pos is the line's 0-based index in the patch, which is exactly GitHub's
+	// diff position (the first @@ header sits at 0, the line below it at 1).
+	for pos, line := range strings.Split(patch, "\n") {
 		// Hunk header — reset newLine to start of this hunk
 		if m := hunkRe.FindStringSubmatch(line); m != nil {
 			n, _ := strconv.Atoi(m[1])
@@ -49,6 +52,8 @@ func Parse(patch string) Hunk {
 			h.DiffPositions[newLine] = pos
 		case strings.HasPrefix(line, "-"):
 			// removed line — present in old file only, no new line counter bump
+		case strings.HasPrefix(line, `\`):
+			// "\ No newline at end of file" — a marker, not a line of content
 		default:
 			// context line (or empty) — bumps new line counter
 			newLine++
