@@ -57,7 +57,10 @@ export async function fetchFindings(): Promise<Finding[]> {
     const res = await fetchWithTimeout('/api/db/findings', 8000)
     if (res.ok) {
       const data: unknown = await res.json()
-      if (Array.isArray(data) && data.length >= 0) {
+      // `data.length >= 0` used to be tested here — always true for an array,
+      // so it never guarded anything. An empty array is a valid result (no
+      // findings) and must not fall through to the mock data below.
+      if (Array.isArray(data)) {
         return data.map((item, i) => normalise(item as Record<string, unknown>, i))
       }
     }
