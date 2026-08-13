@@ -71,17 +71,12 @@ func New(dsn string) (*PostgresStore, error) {
 
 	for _, stmt := range splitSQL(schema) {
 		if _, err := db.Exec(stmt); err != nil {
+			// min is a Go builtin since 1.21 — the local shadowing copy that
+			// used to live here was redundant.
 			return nil, fmt.Errorf("store: migrate %q: %w", stmt[:min(len(stmt), 60)], err)
 		}
 	}
 	return &PostgresStore{db: db}, nil
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 func splitSQL(s string) []string {
