@@ -114,7 +114,10 @@ func buildSummary(findings []llm.Finding) string {
 		return "All scanned chunks clean. ResolvePR found no security issues."
 	}
 
-	bySev := map[string]int{"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0}
+	// LOW must be listed too — it was counted in the headline total but omitted
+	// from the table, so a PR with LOW findings advertised a count that didn't
+	// match the rows beneath it.
+	bySev := map[string]int{"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0}
 	for _, f := range findings {
 		bySev[f.Severity]++
 	}
@@ -126,9 +129,11 @@ func buildSummary(findings []llm.Finding) string {
 | 🔴 CRITICAL | %d |
 | 🟠 HIGH | %d |
 | 🟡 MEDIUM | %d |
+| 🔵 LOW | %d |
 
 See inline review comments below for details on each finding and suggested fixes.
 
 ---
-<sub>Powered by Claude · AST-aware chunking</sub>`, len(findings), bySev["CRITICAL"], bySev["HIGH"], bySev["MEDIUM"])
+<sub>Powered by Claude · AST-aware chunking</sub>`,
+		len(findings), bySev["CRITICAL"], bySev["HIGH"], bySev["MEDIUM"], bySev["LOW"])
 }
