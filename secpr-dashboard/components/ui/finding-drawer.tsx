@@ -50,16 +50,29 @@ export function FindingDetailDrawer({ finding, onClose, allFindings = [] }: Prop
     [finding, allFindings]
   )
 
+  // Reset the dismiss form whenever a different finding is shown. React's
+  // documented "adjusting state when a prop changes" pattern — doing this in an
+  // effect instead costs an extra render pass with stale form state painted.
+  const [shownId, setShownId] = useState<string | null>(null)
+  const findingId = finding?.id ?? null
+  if (findingId !== shownId) {
+    setShownId(findingId)
+    setDismissing(false)
+    setDismissed(false)
+    setReason('')
+    setDismissErr('')
+  }
+
+  // Closing is a render-time adjustment: once there is no finding, `visible`
+  // must be false so the drawer transitions out while still mounted.
+  if (!finding && visible) setVisible(false)
+
+  // Opening still needs an effect: `visible` drives a CSS transition and has to
+  // flip on a frame *after* mount for the animation to actually run.
   useEffect(() => {
-    if (finding) {
-      requestAnimationFrame(() => setVisible(true))
-      setDismissing(false)
-      setDismissed(false)
-      setReason('')
-      setDismissErr('')
-    } else {
-      setVisible(false)
-    }
+    if (!finding) return
+    const raf = requestAnimationFrame(() => setVisible(true))
+    return () => cancelAnimationFrame(raf)
   }, [finding])
 
   const onCloseRef = useRef(onClose)
