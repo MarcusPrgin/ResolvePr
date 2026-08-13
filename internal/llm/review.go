@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -57,8 +58,11 @@ func Review(ctx context.Context, ch ast.Chunk) ([]Finding, error) {
 	)
 
 	body, _ := json.Marshal(apiRequest{
-		Model:       "claude-sonnet-4-6",
-		MaxTokens:   1024,
+		Model: "claude-sonnet-4-6",
+		// A chunk with several findings — each carrying a summary, rationale and
+		// fix patch — overruns 1024 tokens, and a truncated response fails JSON
+		// parsing, so the whole chunk's findings are lost rather than trimmed.
+		MaxTokens:   8192,
 		Temperature: 0, // deterministic output for structured JSON
 		System: []systemBlock{{
 			Type: "text",
@@ -99,17 +103,59 @@ func Review(ctx context.Context, ch ast.Chunk) ([]Finding, error) {
 	return Validate(parsed.Findings, ch), nil
 }
 
-// doWithRetry posts to the Anthropic API with exponential backoff on 429/529.
+// anthropicClient carries an explicit timeout — http.DefaultClient has none.
+var anthropicClient = &http.Client{Timeout: 2 * time.Minute}
+
+// retryable reports whether a status code is worth another attempt: 429 (rate
+// limited), 529 (overloaded), and 5xx (transient server errors). 5xx was
+// previously treated as fatal, which failed a chunk on a blip that a retry
+// would have cleared.
+func retryable(status int) bool {
+	return status == http.StatusTooManyRequests || status == 529 || status >= 500
+}
+
+// parseRetryAfter reads the delay-seconds form of the Retry-After header.
+// Returns 0 when absent or unparseable, leaving the caller's backoff in place.
+func parseRetryAfter(v string) time.Duration {
+	if v == "" {
+		return 0
+	}
+	secs, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	const maxWait = 60
+	if secs > maxWait {
+		secs = maxWait
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// doWithRetry posts to the Anthropic API with exponential backoff, honouring
+// the Retry-After header when the server sends one.
 func doWithRetry(ctx context.Context, body []byte) ([]byte, error) {
 	const maxAttempts = 4
 	delays := []time.Duration{0, 2 * time.Second, 4 * time.Second, 8 * time.Second}
 
+	var (
+		lastStatus int
+		lastBody   []byte
+		// retryAfterHint is carried between iterations rather than stored on the
+		// package, so concurrent scans don't race on it.
+		retryAfterHint time.Duration
+	)
+
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if delays[attempt] > 0 {
+		delay := delays[attempt]
+		// A Retry-After from the previous response beats our fixed backoff.
+		if retryAfterHint > delay {
+			delay = retryAfterHint
+		}
+		if delay > 0 {
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(delays[attempt]):
+			case <-time.After(delay):
 			}
 		}
 
@@ -121,20 +167,23 @@ func doWithRetry(ctx context.Context, body []byte) ([]byte, error) {
 		req.Header.Set("anthropic-version", "2023-06-01")
 		req.Header.Set("content-type", "application/json")
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := anthropicClient.Do(req)
 		if err != nil {
 			return nil, err
 		}
 		raw, _ := io.ReadAll(resp.Body)
+		retryAfterHint = parseRetryAfter(resp.Header.Get("Retry-After"))
 		resp.Body.Close()
 
-		if resp.StatusCode == 429 || resp.StatusCode == 529 {
-			continue
+		if resp.StatusCode == http.StatusOK {
+			return raw, nil
 		}
-		if resp.StatusCode != 200 {
+		if !retryable(resp.StatusCode) {
 			return nil, fmt.Errorf("anthropic %d: %s", resp.StatusCode, raw)
 		}
-		return raw, nil
+		lastStatus, lastBody = resp.StatusCode, raw
 	}
-	return nil, fmt.Errorf("anthropic: rate limited after %d attempts", maxAttempts)
+	// Report the status we actually kept hitting rather than assuming a 429.
+	return nil, fmt.Errorf("anthropic: giving up after %d attempts (last status %d: %s)",
+		maxAttempts, lastStatus, lastBody)
 }
