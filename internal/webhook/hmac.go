@@ -6,8 +6,13 @@ import (
 	"encoding/hex"
 )
 
+// Verify checks GitHub's X-Hub-Signature-256 header against the request body.
+//
+// It fails closed on an empty secret: HMAC with an empty key is still a valid
+// MAC, so without this check an unset WEBHOOK_SECRET would let anyone forge a
+// signature and drive the scan pipeline.
 func Verify(body []byte, header, secret string) bool {
-	if len(header) < 7 {
+	if secret == "" || header == "" {
 		return false
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
