@@ -15,11 +15,11 @@ export async function POST(req: NextRequest) {
   const apiKey = process.env.ANTHROPIC_API_KEY
   if (!apiKey) return Response.json({ error: 'ANTHROPIC_API_KEY not configured' }, { status: 500 })
 
-  let body: { owner: string; repo: string; pr: number }
+  let body: { owner: string; repo: string; pr: number; sha?: string }
   try { body = await req.json() }
   catch { return Response.json({ error: 'Invalid JSON' }, { status: 400 }) }
 
-  const { owner, repo, pr } = body
+  const { owner, repo, pr, sha = '' } = body
   if (!owner || !repo || !pr) {
     return Response.json({ error: 'owner, repo and pr required' }, { status: 400 })
   }
@@ -33,12 +33,16 @@ export async function POST(req: NextRequest) {
       const repoFull = `${owner}/${repo}`
 
       try {
+        // The conflict target must match the table's unique constraint,
+        // UNIQUE (repo_full, pr_number, sha). Targeting (repo_full, pr_number)
+        // matches no constraint, so this upsert always raised and every
+        // dashboard-initiated scan silently failed to record its PR row.
         await sql`
           INSERT INTO pull_requests
             (owner, repo, repo_full, pr_number, sha, status, findings_count, scanned_at)
           VALUES
-            (${owner}, ${repo}, ${repoFull}, ${pr}, '', 'complete', ${findings.length}, ${now})
-          ON CONFLICT (repo_full, pr_number)
+            (${owner}, ${repo}, ${repoFull}, ${pr}, ${sha}, 'complete', ${findings.length}, ${now})
+          ON CONFLICT (repo_full, pr_number, sha)
           DO UPDATE SET status = 'complete', findings_count = ${findings.length}, scanned_at = ${now}`
       } catch (e) {
         console.error('[scan] pr upsert error:', e)
