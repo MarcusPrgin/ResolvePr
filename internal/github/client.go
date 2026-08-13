@@ -7,12 +7,19 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 )
+
+// httpClient carries an explicit timeout. http.DefaultClient has none, so a
+// hung GitHub connection would occupy a scan slot until the caller's context
+// expires (up to 5 minutes) — or forever, for callers without a deadline.
+var httpClient = &http.Client{Timeout: 30 * time.Second}
 
 // Client wraps GitHub App credentials. Construct once, share across requests.
 type Client struct {
@@ -54,12 +61,12 @@ func (c *Client) InstallationToken(ctx context.Context, installationID int64) (s
 		return "", err
 	}
 
-	url := fmt.Sprintf("https://api.github.com/app/installations/%s/access_tokens", strconv.FormatInt(installationID, 10))
-	req, _ := http.NewRequestWithContext(ctx, "POST", url, nil)
+	endpoint := fmt.Sprintf("https://api.github.com/app/installations/%s/access_tokens", strconv.FormatInt(installationID, 10))
+	req, _ := http.NewRequestWithContext(ctx, "POST", endpoint, nil)
 	req.Header.Set("Authorization", "Bearer "+appJWT)
 	req.Header.Set("Accept", "application/vnd.github+json")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -87,38 +94,63 @@ type PullRequestFile struct {
 }
 
 // PullRequestFiles lists the files changed in a PR.
+//
+// GitHub paginates this endpoint (30 per page by default, 100 max, 3000 files
+// total). Without following pages a large PR is only partly scanned, and it
+// fails silently — the caller just sees a short list.
 func PullRequestFiles(ctx context.Context, token, owner, repo string, prNum int) ([]PullRequestFile, error) {
-	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/pulls/%d/files", owner, repo, prNum)
-	req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
-	req.Header.Set("Authorization", "token "+token)
-	req.Header.Set("Accept", "application/vnd.github+json")
+	const perPage = 100
 
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("list files %d: %s", resp.StatusCode, raw)
-	}
+	var all []PullRequestFile
+	for page := 1; ; page++ {
+		url := fmt.Sprintf("https://api.github.com/repos/%s/%s/pulls/%d/files?per_page=%d&page=%d",
+			owner, repo, prNum, perPage, page)
+		req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
+		req.Header.Set("Authorization", "token "+token)
+		req.Header.Set("Accept", "application/vnd.github+json")
 
-	var files []PullRequestFile
-	if err := json.Unmarshal(raw, &files); err != nil {
-		return nil, err
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("list files %d: %s", resp.StatusCode, raw)
+		}
+
+		var files []PullRequestFile
+		if err := json.Unmarshal(raw, &files); err != nil {
+			return nil, err
+		}
+		all = append(all, files...)
+
+		// A short page means we've reached the end.
+		if len(files) < perPage {
+			return all, nil
+		}
 	}
-	return files, nil
 }
 
 // FileContent fetches the RAW bytes of a file at a given commit SHA.
 // AST chunker needs the full file source, not just the diff hunks.
 func FileContent(ctx context.Context, token, owner, repo, ref, path string) ([]byte, error) {
-	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/contents/%s?ref=%s", owner, repo, path, ref)
-	req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
+	// Escape each path segment: a filename containing a space, '?', '#', or
+	// other reserved character would otherwise produce a malformed URL and a
+	// spurious 404. PathEscape per segment keeps the '/' separators intact.
+	segments := strings.Split(path, "/")
+	for i, s := range segments {
+		segments[i] = url.PathEscape(s)
+	}
+	endpoint := fmt.Sprintf("https://api.github.com/repos/%s/%s/contents/%s?ref=%s",
+		url.PathEscape(owner), url.PathEscape(repo),
+		strings.Join(segments, "/"), url.QueryEscape(ref))
+
+	req, _ := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
 	req.Header.Set("Authorization", "token "+token)
 	req.Header.Set("Accept", "application/vnd.github.raw")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
