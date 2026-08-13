@@ -215,7 +215,9 @@ function PRRow({ pr, owner, repo, isActive, onScanComplete }: PRRowProps) {
       const res = await fetch('/api/github/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ owner, repo, pr: pr.number }),
+        // Send the head SHA so the PR row is keyed per-commit, matching the
+        // (repo_full, pr_number, sha) unique constraint the webhook path uses.
+        body: JSON.stringify({ owner, repo, pr: pr.number, sha: pr.head.sha }),
       })
       const data = await res.json()
       if (!res.ok) { setErr(data.error ?? 'Scan failed'); return }
