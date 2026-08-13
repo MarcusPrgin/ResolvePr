@@ -40,7 +40,19 @@ function computeTrend(findings: Finding[], days: number): Bucket[] {
   })
 }
 
-function CustomTooltip({ active, payload, label }: any) {
+interface TooltipEntry {
+  name?: string
+  value?: number
+  color?: string
+}
+
+interface TooltipProps {
+  active?: boolean
+  payload?: TooltipEntry[]
+  label?: string
+}
+
+function CustomTooltip({ active, payload, label }: TooltipProps) {
   if (!active || !payload?.length) return null
   return (
     <div style={{
@@ -54,7 +66,7 @@ function CustomTooltip({ active, payload, label }: any) {
       boxShadow: '0 24px 48px -24px rgba(0,0,0,0.4)',
     }}>
       <p style={{ color: TOKENS.textSecondary, fontWeight: 500, marginBottom: 6 }}>{label}</p>
-      {payload.map((p: any) => (
+      {payload.map(p => (
         <div key={p.name} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 2 }}>
           <span style={{ width: 6, height: 6, borderRadius: '50%', background: p.color, display: 'inline-block' }} />
           <span style={{ color: TOKENS.textTertiary }}>{p.name}:</span>
